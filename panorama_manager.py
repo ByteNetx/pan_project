@@ -70,7 +70,7 @@ OBJECT_TYPES = {
     "external_dynamic_list": Edl,
     "tag": Tag,
     "application_tag": ApplicationTag,
-    "application_filter": ApplicationFilter
+    "application_filter": ApplicationFilter,
     "application_group": ApplicationGroup
 }
 
