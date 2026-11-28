@@ -19,13 +19,12 @@ Excel format
 * Each sheet must have a header row with a ``location`` column and a
   ``name`` column; any other columns map to pan-os-python attribute names
   (case-insensitive).
-* List-valued attributes (rule source/destination/service/etc., address group
-  static_value, service group / url category value) are written as comma-
-  separated strings and automatically split into Python lists.
+* List-valued attributes are written as comma-separated strings and
+  automatically split into Python lists.
 * Boolean attributes (disabled, negate_source, negate_destination) accept
   true/false, yes/no, 1/0.
 * Rule ``move`` parameters are provided as a JSON string in a ``move`` column,
-  e.g. ``{"location": "before", "ref": "some-rule"}``.
+  e.g. ``{"location": "before", "ref": "rule-name"}``.
 """
 
 import argparse
@@ -92,10 +91,7 @@ LIST_FIELDS = {
         "risk",
         "tag"
     },
-    "application_group": {
-        "value",
-        "tag"
-    },
+    "application_group": {"value", "tag"},
     "pre-rulebase": {
         "source",
         "destination",
