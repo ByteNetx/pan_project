@@ -8,24 +8,24 @@ a JSON file (.json).
 
 Excel format
 ------------
-* Optional sheet named "settings" (or "config"/"meta"): rows of key/value
+* Optional sheet named "metadata" (or "meta"): rows of key/value
   pairs in columns A/B. Supported keys: ``audit_comment``.
 * One sheet per object type / rulebase. Sheet names are matched
-  case-insensitively (e.g. "address_object", "Address Objects", "pre-rulebase").
+  case-insensitively.
   Recognized types:
       address_object, address_group, service_object, service_group,
-      url_category, external_dynamic_list,
-      pre-rulebase, post-rulebase
-* Each sheet must have a header row with a ``device_group`` column and a
+      url_category, external_dynamic_list, tag, application_tag,
+      application_filter, application_group, pre-rulebase, post-rulebase
+* Each sheet must have a header row with a ``location`` column and a
   ``name`` column; any other columns map to pan-os-python attribute names
   (case-insensitive).
-* List‑valued attributes (rule source/destination/service/etc., address group
-  static_value, service group / url category value) are written as comma‑
+* List-valued attributes (rule source/destination/service/etc., address group
+  static_value, service group / url category value) are written as comma-
   separated strings and automatically split into Python lists.
 * Boolean attributes (disabled, negate_source, negate_destination) accept
   true/false, yes/no, 1/0.
 * Rule ``move`` parameters are provided as a JSON string in a ``move`` column,
-  e.g. ``{"where": "before", "destination": "some-rule"}``.
+  e.g. ``{"location": "before", "ref": "some-rule"}``.
 """
 
 import argparse
@@ -37,7 +37,7 @@ import re
 import sys
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from panos.objects import (
     AddressGroup,
@@ -46,6 +46,10 @@ from panos.objects import (
     Edl,
     ServiceGroup,
     ServiceObject,
+    Tag,
+    ApplicationTag,
+    ApplicationFilter,
+    ApplicationGroup
 )
 from panos.panorama import DeviceGroup, Panorama
 from panos.policies import PostRulebase, PreRulebase, RuleAuditComment, SecurityRule
@@ -56,9 +60,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-AUDIT_COMMENT_RE = re.compile(r"^(CHG|RITM|INC)[0-9]{7}")
+AUDIT_COMMENT_RE = re.compile(r"^(CHG|RITM|INC)[0-9]{7,8}")
 
-# Registry of supported object types -> pan-os-python class
 OBJECT_TYPES = {
     "address_object": AddressObject,
     "address_group": AddressGroup,
@@ -66,19 +69,33 @@ OBJECT_TYPES = {
     "service_group": ServiceGroup,
     "url_category": CustomUrlCategory,
     "external_dynamic_list": Edl,
+    "tag": Tag,
+    "application_tag": ApplicationTag,
+    "application_filter": ApplicationFilter
+    "application_group": ApplicationGroup
 }
 
-# Registry of supported rulebases -> pan-os-python class
 RULEBASE_TYPES = {
     "pre-rulebase": PreRulebase,
     "post-rulebase": PostRulebase,
 }
 
-# Fields that should be treated as comma-separated lists, per config key.
 LIST_FIELDS = {
-    "address_group": {"static_value", "member_names"},
+    "address_group": {"static_value"},
     "service_group": {"value"},
     "url_category": {"value"},
+    "application_tag": {"tags"},
+    "application_filter": {
+        "category",
+        "subcategory",
+        "technology",
+        "risk",
+        "tag"
+    },
+    "application_group": {
+        "value",
+        "tag"
+    },
     "pre-rulebase": {
         "source",
         "destination",
@@ -111,7 +128,6 @@ LIST_FIELDS = {
 
 BOOLEAN_FIELDS = {"disabled", "negate_source", "negate_destination"}
 
-# Aliases for sheet names -> internal config keys.
 SHEET_NAME_ALIASES = {
     "address_object": "address_object",
     "address_objects": "address_object",
@@ -145,9 +161,37 @@ SHEET_NAME_ALIASES = {
     "post_rules": "post-rulebase",
     "postrulebase": "post-rulebase",
     "post": "post-rulebase",
+    "tag": "tag",
+    "tags": "tag",
+    "application_tag": "application_tag",
+    "application_tags": "application_tag",
+    "application_filter": "application_filter",
+    "application_filters": "application_filter",
+    "application_group": "application_group",
+    "application_groups": "application_group"
 }
 
-SETTINGS_SHEET_NAMES = {"settings", "config", "meta", "metadata"}
+META_SHEET_NAMES = {"meta", "metadata"}
+
+# Bottom-up creation order. Each entry depends only on entries before it.
+# Deletion is the reverse of this list.
+CREATION_ORDER = [
+    # leaf objects
+    "tag",
+    "address_object",
+    "service_object",
+    "external_dynamic_list",
+    "url_category",
+    "application_tag",
+    # objects that reference the leaves above
+    "address_group",
+    "service_group",
+    "application_filter",
+    "application_group",
+    # rules reference everything above
+    "pre-rulebase",
+    "post-rulebase",
+]
 
 
 def _log_section(message: str) -> None:
@@ -156,6 +200,7 @@ def _log_section(message: str) -> None:
     logger.info("=" * 60)
 
 
+# Config loading
 def _normalize_sheet_name(name: str) -> Optional[str]:
     key = name.strip().lower().replace("-", "_").replace(" ", "_")
     key = re.sub(r"_+", "_", key)
@@ -163,7 +208,6 @@ def _normalize_sheet_name(name: str) -> Optional[str]:
 
 
 def _clean_cell(value: Any) -> Any:
-    """Normalize an Excel cell value: strip strings, stringify numbers."""
     if value is None:
         return None
     if isinstance(value, bool):
@@ -179,7 +223,6 @@ def _clean_cell(value: Any) -> Any:
 
 
 def _coerce_record_fields(object_key: str, record: Dict[str, Any]) -> Dict[str, Any]:
-    """Convert string cell values to the types pan-os-python expects."""
     result = dict(record)
 
     for field in LIST_FIELDS.get(object_key, set()):
@@ -203,7 +246,6 @@ def _coerce_record_fields(object_key: str, record: Dict[str, Any]) -> Dict[str, 
 
 
 def _load_config_from_excel(path: Path) -> Dict[str, Any]:
-    """Parse an Excel workbook into the cfg_data structure used by PanoramaManager."""
     try:
         from openpyxl import load_workbook
     except ImportError as exc:  # pragma: no cover
@@ -217,9 +259,8 @@ def _load_config_from_excel(path: Path) -> Dict[str, Any]:
     audit_comment: Optional[str] = None
 
     try:
-        # ---- settings sheet (optional) --------------------------------
         for sheet_name in wb.sheetnames:
-            if sheet_name.strip().lower() in SETTINGS_SHEET_NAMES:
+            if sheet_name.strip().lower() in META_SHEET_NAMES:
                 ws = wb[sheet_name]
                 for row in ws.iter_rows(values_only=True):
                     if not row or row[0] is None:
@@ -230,9 +271,8 @@ def _load_config_from_excel(path: Path) -> Dict[str, Any]:
                         audit_comment = str(val)
                 break
 
-        # ---- object / rulebase sheets ---------------------------------
         for sheet_name in wb.sheetnames:
-            if sheet_name.strip().lower() in SETTINGS_SHEET_NAMES:
+            if sheet_name.strip().lower() in META_SHEET_NAMES:
                 continue
 
             object_key = _normalize_sheet_name(sheet_name)
@@ -253,9 +293,9 @@ def _load_config_from_excel(path: Path) -> Dict[str, Any]:
             ]
             header_idx = {h: i for i, h in enumerate(headers) if h}
 
-            if "device_group" not in header_idx:
+            if "location" not in header_idx:
                 logger.warning(
-                    "Sheet '%s' is missing a 'device_group' column, skipping",
+                    "Sheet '%s' is missing a 'location' column, skipping",
                     sheet_name,
                 )
                 continue
@@ -279,10 +319,10 @@ def _load_config_from_excel(path: Path) -> Dict[str, Any]:
                         continue
                     record[h] = cleaned
 
-                device_group = record.pop("device_group", None)
+                device_group = record.pop("location", None)
                 if not device_group:
                     logger.warning(
-                        "Row without device_group on sheet '%s', skipping",
+                        "Row without location on sheet '%s', skipping",
                         sheet_name,
                     )
                     continue
@@ -313,16 +353,61 @@ def _load_config_from_json(path: Path) -> Dict[str, Any]:
         return json.load(f)
 
 
+def _split_config(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Split a flat {dg: {type: [...]}} config into objects/rules sections.
+
+    Returns:
+        {
+            "objects": {dg: {object_key: [records]}},
+            "rules":   {dg: {rulebase_key: [records]}},
+            "audit_comment": <str or None>,
+        }
+    """
+    audit_comment = data.get("audit_comment")
+    objects_cfg: Dict[str, Dict[str, List[Dict]]] = {}
+    rules_cfg: Dict[str, Dict[str, List[Dict]]] = {}
+
+    for dg, type_map in data.items():
+        if dg == "audit_comment":
+            continue
+        if not isinstance(type_map, dict):
+            logger.warning("Config entry '%s' is not a mapping, skipping", dg)
+            continue
+        for type_key, records in type_map.items():
+            if not isinstance(records, list):
+                logger.warning(
+                    "Config entry '%s.%s' is not a list, skipping", dg, type_key
+                )
+                continue
+            if type_key in RULEBASE_TYPES:
+                rules_cfg.setdefault(dg, {})[type_key] = records
+            elif type_key in OBJECT_TYPES:
+                objects_cfg.setdefault(dg, {})[type_key] = records
+            else:
+                logger.warning(
+                    "Unknown config key '%s' under device group '%s', ignoring",
+                    type_key, dg,
+                )
+
+    return {
+        "objects": objects_cfg,
+        "rules": rules_cfg,
+        "audit_comment": audit_comment,
+    }
+
+
 def _load_config(path: Path) -> Dict[str, Any]:
     suffix = path.suffix.lower()
     if suffix in (".xlsx", ".xlsm", ".xltx", ".xltm"):
-        return _load_config_from_excel(path)
-    if suffix == ".json":
-        return _load_config_from_json(path)
-    raise ValueError(
-        f"Unsupported configuration file '{path.name}'. "
-        "Expected .xlsx/.xlsm (Excel) or .json."
-    )
+        raw = _load_config_from_excel(path)
+    elif suffix == ".json":
+        raw = _load_config_from_json(path)
+    else:
+        raise ValueError(
+            f"Unsupported configuration file '{path.name}'. "
+            "Expected .xlsx/.xlsm (Excel) or .json."
+        )
+    return _split_config(raw)
 
 
 class OperationType(Enum):
@@ -403,7 +488,6 @@ class PanoramaManager:
         else:
             raise ValueError("Either api_key or username/password must be provided")
 
-    # --- Lookup Scope ------------------------------------------------------------
     def _get_device_group(self, device_group_name: str) -> Optional[DeviceGroup]:
         for dg in DeviceGroup.refreshall(self.panorama):
             if dg.name == device_group_name:
@@ -424,12 +508,12 @@ class PanoramaManager:
         return None
 
     def _set_scope(self, device_group_name: str) -> bool:
-        if device_group_name == "Shared":
+        if device_group_name.strip().lower() == "shared":
             self.scope = self.panorama
             return True
         device_group = self._get_device_group(device_group_name)
         if not device_group:
-            logger.error(f"Error: '{device_group_name}' does not exist")
+            logger.warning("Error: device group '%s' does not exist", device_group_name)
             return False
         self.scope = device_group
         return True
@@ -469,54 +553,6 @@ class PanoramaManager:
             logger.error(f"Error deleting {object_type.__name__} '{name}': {e}")
             return False
 
-    @staticmethod
-    def _normalize_object_params(object_key: str, params: Dict) -> Dict:
-        """Map config-file field names to pan-os-python attribute names."""
-        if object_key == "address_group":
-            params = dict(params)
-            if "filter_criteria" in params:
-                params["dynamic_value"] = params.pop("filter_criteria")
-            elif "member_names" in params:
-                params["static_value"] = params.pop("member_names")
-        return params
-
-    def create_or_update_url_category(self, name, params):
-        return self._upsert(CustomUrlCategory, name, params)
-
-    def delete_url_category(self, name):
-        return self._delete_object(CustomUrlCategory, name)
-
-    def create_or_update_address_object(self, name, params):
-        return self._upsert(AddressObject, name, params)
-
-    def delete_address_object(self, name):
-        return self._delete_object(AddressObject, name)
-
-    def create_or_update_address_group(self, name, params):
-        return self._upsert(
-            AddressGroup, name, self._normalize_object_params("address_group", params)
-        )
-
-    def delete_address_group(self, name):
-        return self._delete_object(AddressGroup, name)
-
-    def create_or_update_service_object(self, name, params):
-        return self._upsert(ServiceObject, name, params)
-
-    def delete_service_object(self, name):
-        return self._delete_object(ServiceObject, name)
-
-    def create_or_update_service_group(self, name, params):
-        return self._upsert(ServiceGroup, name, params)
-
-    def delete_service_group(self, name):
-        return self._delete_object(ServiceGroup, name)
-
-    def create_or_update_edl(self, name, params):
-        return self._upsert(Edl, name, params)
-
-    def delete_edl(self, name):
-        return self._delete_object(Edl, name)
 
     def create_or_update_rule(self, rule_params: Dict) -> bool:
         rule_name = rule_params.get("name")
@@ -548,7 +584,7 @@ class PanoramaManager:
     def move_rule(self, rule_name: str, move_params: Dict) -> bool:
         existing_rule = self._get_existing_rule(rule_name)
         if not existing_rule:
-            logger.error(f"Rule '{rule_name}' does not exist.")
+            logger.warning(f"Rule '{rule_name}' does not exist.")
             return False
         try:
             existing_rule.move(**move_params)
@@ -561,7 +597,7 @@ class PanoramaManager:
     def delete_rule(self, rule_name: str) -> bool:
         existing_rule = self._get_existing_rule(rule_name)
         if not existing_rule:
-            logger.error(f"Rule '{rule_name}' does not exist.")
+            logger.warning(f"Rule '{rule_name}' does not exist.")
             return False
         try:
             existing_rule.delete()
@@ -580,12 +616,19 @@ class PanoramaManager:
 
     def _validate_audit_comment(self) -> bool:
         if not self.audit_comment:
-            logger.error("Missing rule audit comment")
+            logger.warning("Missing rule audit comment")
             return False
         if not AUDIT_COMMENT_RE.fullmatch(self.audit_comment):
-            logger.error("Invalid rule audit comment")
+            logger.warning("Invalid rule audit comment")
             return False
         return True
+
+    def _ordered_object_keys(self, operation: str) -> List[str]:
+        keys = [k for k in CREATION_ORDER if k in OBJECT_TYPES]
+        keys.extend(k for k in OBJECT_TYPES if k not in keys)
+        if operation == "delete":
+            keys.reverse()
+        return keys
 
     def _run_object_ops(
         self,
@@ -593,11 +636,12 @@ class PanoramaManager:
         object_data: Dict,
         device_group_name: str,
         results: Dict[str, bool],
-    ) -> None:
-        for object_key, object_cls in OBJECT_TYPES.items():
+    ) -> bool:
+        for object_key in self._ordered_object_keys(operation):
             if object_key not in object_data:
                 continue
 
+            object_cls = OBJECT_TYPES[object_key]
             _log_section(
                 f"{operation.capitalize()}ing {object_key}s in '{device_group_name}'"
             )
@@ -609,8 +653,9 @@ class PanoramaManager:
                     continue
 
                 if operation == "create":
-                    params = self._normalize_object_params(
-                        object_key, {k: v for k, v in obj.items() if k != "name"}
+                    params = _coerce_record_fields(
+                        object_key,
+                        {k: v for k, v in obj.items() if k != "name"},
                     )
                     success = self._upsert(object_cls, name, params)
                 elif operation == "delete":
@@ -625,6 +670,8 @@ class PanoramaManager:
 
                 results[f"{object_key}_{name}"] = success
 
+        return True
+
     def _run_rule_ops(
         self,
         operation: str,
@@ -632,7 +679,6 @@ class PanoramaManager:
         device_group_name: str,
         results: Dict[str, bool],
     ) -> bool:
-        """Returns False to signal early exit (e.g. bad audit comment)."""
         present = [(k, RULEBASE_TYPES[k]) for k in RULEBASE_TYPES if k in object_data]
         if not present:
             return True
@@ -676,31 +722,52 @@ class PanoramaManager:
         failures = [k for k, v in results.items() if v is False]
         if self.commit_changes and not failures:
             logger.info("Committing changes...")
-            self.panorama.commit(admins=[self.username], sync=True)
+            admins = [self.username] if self.username else None
+            self.panorama.commit(admins=admins, sync=True)
             logger.info("Commit completed successfully")
         else:
             logger.info("Updated candidate configuration. Changes not committed")
 
-    # --- Entry Point ---------------------------------------------------------------
-    def run_operation(self, operation: str, cfg_data: Dict[str, Any]) -> Dict[str, bool]:
+    # --- Entry Point -----------------------------------------------------------
+    def run_operation(
+        self,
+        operation: str,
+        cfg_data: Dict[str, Any],
+    ) -> Dict[str, bool]:
+        objects_cfg = cfg_data.get("objects") or {}
+        rules_cfg = cfg_data.get("rules") or {}
+        op = OperationType.from_string(operation.strip().lower()).value
         results: Dict[str, bool] = {}
 
+        # Deletion order: rules first (they reference objects).
+        # Create/list/move order: objects first, then rules.
+        if op == "delete":
+            ordered_sections: List[
+                tuple[Dict[str, Dict[str, List[Dict]]], Callable[..., bool]]
+            ] = [
+                (rules_cfg, self._run_rule_ops),
+                (objects_cfg, self._run_object_ops),
+            ]
+        else:
+            ordered_sections = [
+                (objects_cfg, self._run_object_ops),
+                (rules_cfg, self._run_rule_ops),
+            ]
+
         try:
-            op = OperationType.from_string(operation).value
-
-            for device_group_name, object_data in cfg_data.items():
-                if not self._set_scope(device_group_name):
-                    return results
-                if not object_data:
-                    continue
-
-                if op in ("create", "delete", "list"):
-                    self._run_object_ops(op, object_data, device_group_name, results)
-
-                if not self._run_rule_ops(
-                    op, object_data, device_group_name, results
-                ):
-                    return results
+            for section_cfg, runner in ordered_sections:
+                for device_group_name, section_data in section_cfg.items():
+                    if not self._set_scope(device_group_name):
+                        logger.error(
+                            "Skipping device group '%s' — scope could not be set",
+                            device_group_name,
+                        )
+                        results[f"scope_{device_group_name}"] = False
+                        continue
+                    if not section_data:
+                        continue
+                    if not runner(op, section_data, device_group_name, results):
+                        return results
 
             if op in ("create", "delete", "move") and results:
                 self._maybe_commit(results)
@@ -708,7 +775,7 @@ class PanoramaManager:
             return results
 
         except Exception as e:
-            logger.error(f"Error in object operation: {e}")
+            logger.error("Error in object operation: %s", e, exc_info=True)
             return results
 
 
@@ -761,7 +828,7 @@ def get_secret(vault, vaultpath):
 
 def main():
     args = parse_arguments()
-    base_path = Path.home() / "pyenv3.13" / "panos" / "pan_project"
+    base_path = Path.home() / "pyenv3.12" / "panos" / "pan_project"
     filepath = Path(f"{base_path}/config/{args.file}")
 
     PANORAMA_HOST = args.hostname
@@ -772,7 +839,7 @@ def main():
     AUDIT_COMMENT = args.audit or None
     COMMIT = args.commit
     VAULT = "panos_secrets.bin"
-    vaultpath = Path.home() / "pyenv3.13" / "secrets"
+    vaultpath = Path.home() / "pyenv3.9" / "secrets"
 
     if not os.path.isfile(filepath):
         logger.info("Error: Objects must be provided")
@@ -786,9 +853,9 @@ def main():
 
     if not AUDIT_COMMENT:
         AUDIT_COMMENT = data.get("audit_comment")
-    cfg_data = {k: v for k, v in data.items() if k != "audit_comment"}
 
-    if not cfg_data:
+    if not (data.get("objects") or data.get("rules")):
+        logger.info("Configuration contains no objects or rules, nothing to do.")
         sys.exit(0)
 
     # Resolve credentials and construct the manager
@@ -806,7 +873,7 @@ def main():
         commit_changes=COMMIT,
     )
 
-    results = manager.run_operation(OPERATION, cfg_data)
+    results = manager.run_operation(OPERATION, data)
 
     logger.info("Operation results:")
     for obj_name, success in results.items():
