@@ -883,7 +883,7 @@ def get_secret(vaultpath, vault):
         from encryption import CredentialManager
     except ImportError:
         logger.error("Failed to import encryption.CredentialManager")
-        sys.exit(0)
+        sys.exit(1)
 
     try:
         manager = CredentialManager(file_path=vaultpath, file_name=vault)
@@ -892,7 +892,7 @@ def get_secret(vaultpath, vault):
         logger.error(
             "Failed to decrypt credentials. Check vault path and file name."
         )
-        sys.exit(0)
+        sys.exit(1)
 
 
 def main():
