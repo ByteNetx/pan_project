@@ -838,27 +838,19 @@ def parse_arguments():
         help="Configuration file path or name (.xlsx/.xlsm/.json). "
     )
     parser.add_argument(
-            "--config_dir", type=str,
-            default=os.environ.get(
-                "CONFIG_DIR", str(Path.cwd() / "config")
-            ),
-            help="Configuration directory (default: $CONFIG_DIR or "
-                 "./config)",
-        )
+        "--config_dir", type=str,
+        default=os.environ.get(
+            "CONFIG_DIR", str(Path.cwd() / "config")
+        ),
+        help="Configuration directory (default: $CONFIG_DIR or "
+             "./config)",
+    )
     parser.add_argument(
         "--operation", "-o",
         choices=["create", "delete", "move", "list"],
         nargs="?", const="list", default="list",
         help="Operation modes are create, delete, move, or list. Default to 'list'",
     )
-
-    auth = parser.add_mutually_exclusive_group(required=False)
-    auth.add_argument(
-        "--password", "-p", action=Password, nargs="?", dest="passwd",
-        help="Panorama admin password",
-    )
-    auth.add_argument("--apikey", "-a", type=str, help="Panorama API key")
-
     parser.add_argument("--audit", type=str, help="Rule audit comments")
     parser.add_argument("--commit", action="store_true", help="Commit changes")
     parser.add_argument(
@@ -876,10 +868,17 @@ def parse_arguments():
              "~/python-project/secrets)",
     )
 
+    auth = parser.add_mutually_exclusive_group(required=False)
+    auth.add_argument(
+        "--password", "-p", action=Password, nargs="?", dest="passwd",
+        help="Panorama admin password",
+    )
+    auth.add_argument("--apikey", "-a", type=str, help="Panorama API key")
+
     return parser.parse_args()
 
 
-def get_secret(vaultpath, vault):
+def get_secret(vaultpath, vault, key_input: Optional[str] = None):
     try:
         from encryption import CredentialManager
     except ImportError:
@@ -888,10 +887,11 @@ def get_secret(vaultpath, vault):
 
     try:
         manager = CredentialManager(file_path=vaultpath, file_name=vault)
-        return manager.decrypt()
+        return manager.decrypt(key_input)
     except TypeError:
         logger.error(
-            "Failed to decrypt credentials. Check vault path and file name."
+            "Failed to decrypt credentials. Check vault path, vault name "
+            "and decryption key."
         )
         sys.exit(1)
 
@@ -932,9 +932,9 @@ def main():
         AUDIT_COMMENT = data.get("audit_comment")
 
     if not API_KEY and not USERNAME:
-        API_KEY = get_secret(VAULT_PATH, VAULT_FILE).get("pano_apikey")
+        API_KEY = get_secret(VAULT_PATH, VAULT_FILE, os.environ.get("DECRYPTION_KEY")).get("pano_apikey")
     if USERNAME and not PASSWORD:
-        PASSWORD = get_secret(VAULT_PATH, VAULT_FILE).get(USERNAME)
+        PASSWORD = get_secret(VAULT_PATH, VAULT_FILE, os.environ.get("DECRYPTION_KEY")).get(USERNAME)
 
     manager = PanoramaManager(
         hostname=PANORAMA_HOST,
