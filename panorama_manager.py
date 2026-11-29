@@ -1,15 +1,30 @@
 #!/usr/bin/env python3
-"""Manage Panorama objects and security rules from Excel or JSON.
+"""
+Manage security rules and their referenced objects in Panorama device groups
+using the pan-os-python SDK.
 
-Sections: address_object, address_group, service_object, service_group,
-url_category, external_dynamic_list, tag, application_tag, application_filter,
-application_group, pre-rulebase, post-rulebase.
+Configuration can be supplied either as an Excel workbook (.xlsx/.xlsm) or as
+a JSON file (.json).
 
-Excel: one sheet per section with ``location`` and ``name`` columns.
-JSON: flat ``{device_group: {section: [records]}}``.  Lists are comma
-separated; booleans accept yes/no/true/false/1/0; rule moves use a JSON
-``move`` column or ``move_location``/``move_ref``.  Security profiles are not
-managed; rules may reference existing profiles through native SDK fields.
+Excel format
+------------
+* Optional sheet named "metadata" (or "meta"): rows of key/value
+  pairs in columns A/B. Supported keys: ``audit_comment``.
+* One sheet per object type / rulebase. Sheet names are matched
+  case-insensitively.
+  Recognized types:
+      address_object, address_group, service_object, service_group,
+      url_category, external_dynamic_list, tag, application_tag,
+      application_filter, application_group, pre-rulebase, post-rulebase
+* Each sheet must have a header row with a ``location`` column and a
+  ``name`` column; any other columns map to pan-os-python attribute names
+  (case-insensitive).
+* List-valued attributes are written as comma-separated strings and
+  automatically split into Python lists.
+* Boolean attributes (disabled, negate_source, negate_destination) accept
+  true/false, yes/no, 1/0.
+* Rule ``move`` parameters are provided as a JSON string in a ``move`` column,
+  e.g. ``{"location": "before", "ref": "rule-name"}``.
 """
 
 import argparse
@@ -19,20 +34,21 @@ import logging
 import os
 import re
 import sys
-from functools import lru_cache
+from enum import Enum
 from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
 
 from panos.objects import (
     AddressGroup,
     AddressObject,
-    ApplicationFilter,
-    ApplicationGroup,
-    ApplicationTag,
     CustomUrlCategory,
     Edl,
     ServiceGroup,
     ServiceObject,
     Tag,
+    ApplicationTag,
+    ApplicationFilter,
+    ApplicationGroup
 )
 from panos.panorama import DeviceGroup, Panorama
 from panos.policies import PostRulebase, PreRulebase, RuleAuditComment, SecurityRule
@@ -41,12 +57,11 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
-log = logging.getLogger("panorama_manager")
+logger = logging.getLogger(__name__)
 
-AUDIT_RE = re.compile(r"^(CHG[0-9]{7}|RITM[0-9]{7}|INC[0-9]{8})$")
-META_SHEETS = {"meta", "metadata"}
+AUDIT_COMMENT_RE = re.compile(r"^(CHG|RITM|INC)[0-9]{7,8}")
 
-OBJECTS = {
+OBJECT_TYPES = {
     "address_object": AddressObject,
     "address_group": AddressGroup,
     "service_object": ServiceObject,
@@ -56,326 +71,419 @@ OBJECTS = {
     "tag": Tag,
     "application_tag": ApplicationTag,
     "application_filter": ApplicationFilter,
-    "application_group": ApplicationGroup,
+    "application_group": ApplicationGroup
 }
-RULEBASES = {"pre-rulebase": PreRulebase, "post-rulebase": PostRulebase}
+
+RULEBASE_TYPES = {
+    "pre-rulebase": PreRulebase,
+    "post-rulebase": PostRulebase,
+}
 
 LIST_FIELDS = {
     "address_object": {"tag"},
-    "address_group": {"static_value", "tag"},
     "service_object": {"tag"},
+    "address_group": {"static_value", "dynamic_value", "tag"},
     "service_group": {"value", "tag"},
     "url_category": {"url_value"},
     "external_dynamic_list": {"exceptions"},
     "application_tag": {"tags"},
-    "application_filter": {"category", "subcategory", "technology", "risk", "tag"},
+    "application_filter": {
+        "category",
+        "subcategory",
+        "technology",
+        "risk",
+        "tag"
+    },
     "application_group": {"value", "tag"},
     "pre-rulebase": {
-        "source", "destination", "source_hip", "destination_hip", "application",
-        "service", "category", "source_user", "hip_profiles", "fromzone",
-        "tozone", "tag", "target", "source_devices", "destination_devices",
+        "source",
+        "destination",
+        "source_hip",
+        "destination_hip",
+        "application",
+        "service",
+        "category",
+        "source_user",
+        "hip_profiles",
+        "fromzone",
+        "tozone",
+        "tag",
+    },
+    "post-rulebase": {
+        "source",
+        "destination",
+        "source_hip",
+        "destination_hip",
+        "application",
+        "service",
+        "category",
+        "source_user",
+        "hip_profiles",
+        "fromzone",
+        "tozone",
+        "tag",
     },
 }
-LIST_FIELDS["post-rulebase"] = LIST_FIELDS["pre-rulebase"]
 
-BOOL_FIELDS = {
-    "disabled", "negate_source", "negate_destination", "negate_target",
-    "log_start", "log_end", "icmp_unreachable",
-    "disable_server_response_inspection", "expand_domain",
-}
+BOOLEAN_FIELDS = {"disabled", "negate_source", "negate_destination"}
 
-RULE_ALIASES = {
-    "rule_name": "name",
-    "from_zone": "fromzone", "from": "fromzone", "source_zone": "fromzone",
-    "to_zone": "tozone", "to": "tozone", "destination_zone": "tozone",
-    "source_address": "source", "source_addresses": "source", "src": "source",
-    "destination_address": "destination", "destination_addresses": "destination",
-    "dst": "destination",
-    "url_category": "category",
-    "source_users": "source_user", "user": "source_user",
-    "applications": "application", "app": "application",
-    "services": "service",
-    "log_forwarding": "log_setting",
-    "log_forwarding_profile": "log_setting",
-    "tags": "tag",
-}
-
-ALIASES = {
-    "address_object": {
-        "ip_address": "value", "address": "value", "address_value": "value",
-    },
-    "address_group": {
-        "member_names": "static_value", "members": "static_value",
-        "members_list": "static_value", "static_members": "static_value",
-        "filter_criteria": "dynamic_value", "dynamic_filter": "dynamic_value",
-    },
-    "service_object": {
-        "port": "destination_port", "destination": "destination_port",
-        "dst_port": "destination_port",
-    },
-    "service_group": {"members": "value", "services": "value"},
-    "url_category": {
-        "value": "url_value", "url_list": "url_value", "urls": "url_value",
-        "members": "url_value",
-    },
-    "external_dynamic_list": {
-        "url": "source", "type": "edl_type", "list_type": "edl_type",
-    },
-    "application_tag": {"value": "tags"},
-    "application_group": {"members": "value"},
-    "pre-rulebase": RULE_ALIASES,
-    "post-rulebase": RULE_ALIASES,
-}
-
-SHEET_ALIASES = {
-    "address": "address_object", "addresses": "address_object",
+SHEET_NAME_ALIASES = {
+    "address_object": "address_object",
+    "address_objects": "address_object",
+    "addressobject": "address_object",
+    "addresses": "address_object",
+    "address_group": "address_group",
     "address_groups": "address_group",
-    "service": "service_object", "services": "service_object",
+    "addressgroup": "address_group",
+    "service_object": "service_object",
+    "service_objects": "service_object",
+    "serviceobject": "service_object",
+    "services": "service_object",
+    "service_group": "service_group",
     "service_groups": "service_group",
-    "url_categories": "url_category", "custom_url_category": "url_category",
-    "edl": "external_dynamic_list", "edls": "external_dynamic_list",
-    "tags": "tag",
-    "application_tags": "application_tag",
-    "application_filters": "application_filter",
-    "application_groups": "application_group",
-    "pre": "pre-rulebase", "pre_rules": "pre-rulebase",
+    "servicegroup": "service_group",
+    "url_category": "url_category",
+    "url_categories": "url_category",
+    "custom_url_category": "url_category",
+    "custom_url_categories": "url_category",
+    "urlcategory": "url_category",
+    "external_dynamic_list": "external_dynamic_list",
+    "external_dynamic_lists": "external_dynamic_list",
+    "externaldynamiclist": "external_dynamic_list",
+    "edl": "external_dynamic_list",
+    "edls": "external_dynamic_list",
     "pre_rulebase": "pre-rulebase",
-    "post": "post-rulebase", "post_rules": "post-rulebase",
+    "pre_rules": "pre-rulebase",
+    "prerulebase": "pre-rulebase",
+    "pre": "pre-rulebase",
     "post_rulebase": "post-rulebase",
+    "post_rules": "post-rulebase",
+    "postrulebase": "post-rulebase",
+    "post": "post-rulebase",
+    "tag": "tag",
+    "tags": "tag",
+    "application_tag": "application_tag",
+    "application_tags": "application_tag",
+    "application_filter": "application_filter",
+    "application_filters": "application_filter",
+    "application_group": "application_group",
+    "application_groups": "application_group"
 }
 
-ORDER = [
-    "tag", "address_object", "service_object", "external_dynamic_list",
-    "url_category", "application_tag", "address_group", "service_group",
-    "application_filter", "application_group", "pre-rulebase", "post-rulebase",
+META_SHEET_NAMES = {"meta", "metadata"}
+
+# Bottom-up creation order. Each entry depends only on entries before it.
+# Deletion is the reverse of this list.
+CREATION_ORDER = [
+    # leaf objects
+    "tag",
+    "address_object",
+    "service_object",
+    "external_dynamic_list",
+    "url_category",
+    "application_tag",
+    # objects that reference the leaves above
+    "address_group",
+    "service_group",
+    "application_filter",
+    "application_group",
+    # rules reference everything above
+    "pre-rulebase",
+    "post-rulebase",
 ]
-OP_WORDS = {"create": "Creating", "delete": "Deleting", "list": "Listing",
-            "move": "Moving"}
 
 
-def _norm(value):
-    key = str(value).strip().lower().replace("-", "_")
-    key = re.sub(r"\s+", "_", key)
-    return re.sub(r"_+", "_", key).strip("_")
+def _log_section(message: str) -> None:
+    logger.info("=" * 60)
+    logger.info(message)
+    logger.info("=" * 60)
 
 
-def _section(name):
-    key = _norm(name)
-    if key in OBJECTS or key in RULEBASES:
-        return key
-    return SHEET_ALIASES.get(key)
+# Config loading
+def _normalize_sheet_name(name: str) -> Optional[str]:
+    key = name.strip().lower().replace("-", "_").replace(" ", "_")
+    key = re.sub(r"_+", "_", key)
+    return SHEET_NAME_ALIASES.get(key)
 
 
-def _clean(value):
+def _clean_cell(value: Any) -> Any:
     if value is None:
         return None
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
-        return str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+        if isinstance(value, float) and value.is_integer():
+            return str(int(value))
+        return str(value)
     if isinstance(value, str):
-        return value.strip() or None
+        s = value.strip()
+        return s if s else None
     return value
 
 
-def _bool(value):
-    if isinstance(value, bool):
-        return value, True
-    if isinstance(value, (int, float)) and value in (0, 1):
-        return bool(value), True
-    if isinstance(value, str):
-        text = value.strip().lower()
-        if text in ("true", "yes", "y", "1", "on"):
-            return True, True
-        if text in ("false", "no", "n", "0", "off"):
-            return False, True
-    return None, False
+def _coerce_record_fields(object_key: str, record: Dict[str, Any]) -> Dict[str, Any]:
+    result = dict(record)
 
+    for field in LIST_FIELDS.get(object_key, set()):
+        if field in result and isinstance(result[field], str):
+            result[field] = [
+                item.strip() for item in result[field].split(",") if item.strip()
+            ]
 
-@lru_cache(maxsize=None)
-def _known_params(cls):
-    try:
-        params = getattr(cls(), "_params", None)
-    except Exception:
-        return None
-    return frozenset(p.name for p in params) | {"name"} if params else None
+    for field in BOOLEAN_FIELDS:
+        if field in result and isinstance(result[field], str):
+            result[field] = result[field].strip().lower() in ("true", "yes", "1")
 
+    if "move" in result and isinstance(result["move"], str):
+        try:
+            result["move"] = json.loads(result["move"])
+        except json.JSONDecodeError:
+            logger.warning("Invalid JSON in 'move' column: %r", result["move"])
+            result.pop("move")
 
-def _filter_params(cls, params, name=""):
-    known = _known_params(cls)
-    if known is None:
-        return params
-    unknown = sorted(set(params) - known)
-    if unknown:
-        log.warning("Ignoring unsupported field(s) for %s '%s': %s",
-                    cls.__name__, name, ", ".join(unknown))
-    return {key: value for key, value in params.items() if key in known}
-
-
-def _coerce(section, record):
-    aliases = ALIASES.get(section, {})
-    result = {}
-    for raw_key, value in record.items():
-        key = _norm(raw_key)
-        result[aliases.get(key, key)] = value
-
-    if section in RULEBASES:
-        location = result.pop("move_location", None)
-        ref = result.pop("move_ref", None)
-        if location and "move" not in result:
-            result["move"] = {"location": str(location).strip().lower()}
-            if ref:
-                result["move"]["ref"] = str(ref).strip()
-
-        if "move" in result:
-            move = result["move"]
-            if isinstance(move, str):
-                try:
-                    move = json.loads(move)
-                except json.JSONDecodeError:
-                    log.warning("Invalid JSON in 'move': %r", result["move"])
-                    move = None
-            if isinstance(move, dict):
-                move = {k: move[k] for k in ("location", "ref") if k in move}
-                move["location"] = str(move.get("location", "")).strip().lower()
-                if move["location"] not in ("before", "after", "top", "bottom"):
-                    log.warning("Invalid move location %r", move.get("location"))
-                    move = None
-                elif move["location"] in ("before", "after") and not move.get("ref"):
-                    log.warning("A '%s' move requires a ref", move["location"])
-                    move = None
-                elif move.get("ref"):
-                    move["ref"] = str(move["ref"]).strip()
-            else:
-                log.warning("The 'move' value must be an object, got %r", move)
-                move = None
-            if move is None:
-                result.pop("move", None)
-            else:
-                result["move"] = move
-
-    for field in LIST_FIELDS.get(section, ()):
-        value = result.get(field)
-        if isinstance(value, str):
-            result[field] = [v.strip() for v in value.split(",") if v.strip()]
-
-    for field in BOOL_FIELDS:
-        if field not in result:
-            continue
-        parsed, ok = _bool(result[field])
-        if ok:
-            result[field] = parsed
-        else:
-            log.warning("Ignoring non-boolean value %r for '%s' on %s '%s'",
-                        result[field], field, section, result.get("name", ""))
-            result.pop(field)
     return result
 
 
-def _load_excel(path):
+def _load_config_from_excel(path: Path) -> Dict[str, Any]:
     try:
         from openpyxl import load_workbook
-    except ImportError as exc:
-        raise RuntimeError("openpyxl is required to read Excel configs") from exc
+    except ImportError as exc:  # pragma: no cover
+        raise ImportError(
+            "openpyxl is required to read Excel configs. Install with "
+            "`pip install openpyxl`."
+        ) from exc
 
-    workbook = load_workbook(path, data_only=True, read_only=True)
-    data = {}
+    wb = load_workbook(path, data_only=True, read_only=True)
+    cfg_data: Dict[str, Any] = {}
+    audit_comment: Optional[str] = None
+
     try:
-        for sheet in workbook.worksheets:
-            if _norm(sheet.title) in META_SHEETS:
-                for row in sheet.iter_rows(values_only=True):
-                    if row and row[0] is not None:
-                        if _norm(row[0]) == "audit_comment" and len(row) > 1 and row[1]:
-                            data["audit_comment"] = str(row[1]).strip()
+        for sheet_name in wb.sheetnames:
+            if sheet_name.strip().lower() in META_SHEET_NAMES:
+                ws = wb[sheet_name]
+                for row in ws.iter_rows(values_only=True):
+                    if not row or row[0] is None:
+                        continue
+                    key = str(row[0]).strip().lower()
+                    val = _clean_cell(row[1]) if len(row) > 1 else None
+                    if key == "audit_comment" and val:
+                        audit_comment = str(val)
+                break
+
+        for sheet_name in wb.sheetnames:
+            if sheet_name.strip().lower() in META_SHEET_NAMES:
                 continue
 
-            section = _section(sheet.title)
-            if section is None:
-                log.warning("Skipping unrecognized sheet: %s", sheet.title)
+            object_key = _normalize_sheet_name(sheet_name)
+            if object_key is None:
+                logger.warning("Skipping unrecognized sheet: %s", sheet_name)
                 continue
 
-            rows = sheet.iter_rows(values_only=True)
+            ws = wb[sheet_name]
+            rows_iter = ws.iter_rows(values_only=True)
             try:
-                headers = [_norm(h) if h is not None else "" for h in next(rows)]
+                header_row = next(rows_iter)
             except StopIteration:
                 continue
-            if "location" not in headers or "name" not in headers:
-                log.warning("Sheet '%s' needs location and name columns", sheet.title)
+
+            headers = [
+                str(h).strip().lower() if h is not None else ""
+                for h in header_row
+            ]
+            header_idx = {h: i for i, h in enumerate(headers) if h}
+
+            if "location" not in header_idx:
+                logger.warning(
+                    "Sheet '%s' is missing a 'location' column, skipping",
+                    sheet_name,
+                )
                 continue
 
-            for row in rows:
-                record = {}
-                for header, value in zip(headers, row):
-                    cleaned = _clean(value)
-                    if header and cleaned is not None:
-                        record[header] = cleaned
-                device_group = record.pop("location", None)
-                if not device_group or not record.get("name"):
-                    log.warning("Skipping row without location/name on '%s'", sheet.title)
+            if "name" not in header_idx:
+                logger.warning(
+                    "Sheet '%s' is missing a 'name' column, skipping", sheet_name
+                )
+                continue
+
+            for row in rows_iter:
+                if not any(v is not None for v in row):
                     continue
-                data.setdefault(str(device_group).strip(), {}).setdefault(
-                    section, []
+
+                record: Dict[str, Any] = {}
+                for h, idx in header_idx.items():
+                    if idx >= len(row):
+                        continue
+                    cleaned = _clean_cell(row[idx])
+                    if cleaned is None or cleaned == "":
+                        continue
+                    record[h] = cleaned
+
+                device_group = record.pop("location", None)
+                if not device_group:
+                    logger.warning(
+                        "Row without location on sheet '%s', skipping",
+                        sheet_name,
+                    )
+                    continue
+
+                if not record.get("name"):
+                    logger.warning(
+                        "Row without a name on sheet '%s', skipping", sheet_name
+                    )
+                    continue
+
+                device_group = str(device_group).strip()
+                record = _coerce_record_fields(object_key, record)
+
+                cfg_data.setdefault(device_group, {}).setdefault(
+                    object_key, []
                 ).append(record)
     finally:
-        workbook.close()
-    return data
+        wb.close()
+
+    if audit_comment:
+        cfg_data["audit_comment"] = audit_comment
+
+    return cfg_data
 
 
-def _load(path):
-    suffix = path.suffix.lower()
-    if suffix in (".xlsx", ".xlsm", ".xltx", ".xltm"):
-        raw = _load_excel(path)
-    elif suffix == ".json":
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    else:
-        raise ValueError(
-            f"Unsupported file '{path.name}'; expected .xlsx/.xlsm or .json"
-        )
-    if not isinstance(raw, dict):
-        raise ValueError("the JSON configuration must be a top-level object")
+def _load_config_from_json(path: Path) -> Dict[str, Any]:
+    with open(path, "r", encoding="utf-8-sig") as f:
+        return json.load(f)
 
-    objects, rules, errors = {}, {}, []
-    for device_group, sections in raw.items():
-        if device_group in ("audit_comment", "commit"):
+
+def _split_config(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Split a flat {dg: {type: [...]}} config into objects/rules sections.
+
+    Returns:
+        {
+            "objects": {dg: {object_key: [records]}},
+            "rules":   {dg: {rulebase_key: [records]}},
+            "audit_comment": <str or None>,
+        }
+    """
+    audit_comment = data.get("audit_comment")
+    objects_cfg: Dict[str, Dict[str, List[Dict]]] = {}
+    rules_cfg: Dict[str, Dict[str, List[Dict]]] = {}
+
+    for dg, type_map in data.items():
+        if dg == "audit_comment":
             continue
-        if not isinstance(sections, dict):
-            errors.append(f"{device_group}: expected a mapping of sections")
+        if not isinstance(type_map, dict):
+            logger.warning("Config entry '%s' is not a mapping, skipping", dg)
             continue
-        for raw_key, records in sections.items():
-            section = _section(raw_key)
-            if section is None:
-                log.warning("Unknown section '%s' under '%s'", raw_key, device_group)
-                continue
+        for type_key, records in type_map.items():
             if not isinstance(records, list):
-                errors.append(f"{device_group}.{raw_key}: expected a list")
+                logger.warning(
+                    "Config entry '%s.%s' is not a list, skipping", dg, type_key
+                )
                 continue
-            bucket = rules if section in RULEBASES else objects
-            target = bucket.setdefault(device_group, {}).setdefault(section, [])
-            for record in records:
-                if not isinstance(record, dict):
-                    errors.append(f"{device_group}.{raw_key}: record is not an object")
-                    continue
-                target.append(_coerce(section, record))
+            if type_key in RULEBASE_TYPES:
+                rules_cfg.setdefault(dg, {})[type_key] = records
+            elif type_key in OBJECT_TYPES:
+                objects_cfg.setdefault(dg, {})[type_key] = records
+            else:
+                logger.warning(
+                    "Unknown config key '%s' under device group '%s', ignoring",
+                    type_key, dg,
+                )
 
     return {
-        "objects": objects,
-        "rules": rules,
-        "audit_comment": raw.get("audit_comment"),
-        "errors": errors,
+        "objects": objects_cfg,
+        "rules": rules_cfg,
+        "audit_comment": audit_comment,
     }
 
 
+def _load_config(path: Path) -> Dict[str, Any]:
+    suffix = path.suffix.lower()
+    if suffix in (".xlsx", ".xlsm", ".xltx", ".xltm"):
+        raw = _load_config_from_excel(path)
+    elif suffix == ".json":
+        raw = _load_config_from_json(path)
+    else:
+        raise ValueError(
+            f"Unsupported configuration file '{path.name}'. "
+            "Expected .xlsx/.xlsm (Excel) or .json."
+        )
+    return _split_config(raw)
+
+
+class OperationType(Enum):
+    CREATE = "create"
+    DELETE = "delete"
+    LIST = "list"
+    MOVE = "move"
+
+    @classmethod
+    def from_string(cls, value: str) -> "OperationType":
+        try:
+            return cls(value.lower())
+        except ValueError:
+            raise ValueError(
+                f"Invalid operation: {value}. "
+                "Must be 'create', 'delete', 'list', or 'move'"
+            )
+
+
+class ObjectType(Enum):
+    ADDRESS = "address_object"
+    ADDRESS_GROUP = "address_group"
+    SERVICE = "service_object"
+    SERVICE_GROUP = "service_group"
+    URL_CATEGORY = "url_category"
+    EDL = "external_dynamic_list"
+
+    @classmethod
+    def from_string(cls, value: str) -> "ObjectType":
+        try:
+            return cls(value.lower())
+        except ValueError:
+            raise ValueError(f"Invalid object type: {value}.")
+
+
+class RuleType(Enum):
+    PRE_RULE = "pre-rulebase"
+    POST_RULE = "post-rulebase"
+
+    @classmethod
+    def from_string(cls, value: str) -> "RuleType":
+        try:
+            return cls(value.lower())
+        except ValueError:
+            raise ValueError(
+                f"Invalid rulebase type: {value}. "
+                "Must be 'pre-rulebase' or 'post-rulebase'"
+            )
+
+
 class PanoramaManager:
-    def __init__(self, hostname, username=None, password=None, api_key=None,
-                 audit_comment=None, commit_changes=False, **kwargs):
+    """Manage security rules and objects in a Panorama rulebase."""
+
+    def __init__(
+        self,
+        hostname: str,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        api_key: Optional[str] = None,
+        audit_comment: Optional[str] = None,
+        commit_changes: bool = False,
+        **kwargs,
+    ):
+        self.hostname = hostname
         self.username = username
         self.audit_comment = audit_comment
         self.commit_changes = commit_changes
         self.scope = None
+        self.object_type = None
         self.rulebase = None
+
+        # Caches: one API refresh per object type / rulebase / device-group list,
+        # instead of one refresh per object or rule.
         self._device_groups = None
         self._object_cache = {}
         self._rule_cache = {}
+        self._scope_name = None
 
         if api_key:
             self.panorama = Panorama(hostname, api_key=api_key)
@@ -384,460 +492,430 @@ class PanoramaManager:
                 hostname, api_username=username, api_password=password
             )
         else:
-            raise ValueError("Either api_key or username/password is required")
+            raise ValueError("Either api_key or username/password must be provided")
 
-
-    def _set_scope(self, device_group):
-        self.scope = None
-        self.rulebase = None
-        self._object_cache.clear()
-        self._rule_cache.clear()
-
-        if device_group.strip().lower() == "shared":
-            self.scope = self.panorama
-            return True
-
+    def _get_device_group(self, device_group_name: str) -> Optional[DeviceGroup]:
         if self._device_groups is None:
             self._device_groups = list(DeviceGroup.refreshall(self.panorama))
         for dg in self._device_groups:
-            if dg.name == device_group:
-                self.scope = dg
-                return True
-        log.warning("Device group '%s' not found", device_group)
-        return False
+            if dg.name == device_group_name:
+                return dg
+        return None
 
-    @staticmethod
-    def _ensure_rulebase(parent, rulebase_cls):
-        for child in getattr(parent, "children", []):
-            if isinstance(child, rulebase_cls):
-                return child
-        return parent.add(rulebase_cls())
-
-    def _existing(self, cls, name):
-        cache = self._object_cache.get(cls)
+    def _get_existing_object(self, object_type: type, name: str):
+        cache = self._object_cache.get(object_type)
         if cache is None:
-            cache = {obj.name: obj for obj in cls.refreshall(self.scope) if obj.name}
-            self._object_cache[cls] = cache
+            cache = {
+                obj.name: obj
+                for obj in object_type.refreshall(self.scope)
+                if obj.name is not None
+            }
+            self._object_cache[object_type] = cache
         return cache.get(name)
 
-
-    def _upsert(self, cls, name, params):
-        try:
-            params = _filter_params(cls, params, name)
-            obj = self._existing(cls, name)
-            if obj:
-                log.info("%s '%s' already exists, updating", cls.__name__, name)
-                for key, value in params.items():
-                    setattr(obj, key, value)
-                obj.apply()
-            else:
-                log.info("%s '%s' does not exist, creating", cls.__name__, name)
-                obj = cls(name=name, **params)
-                self.scope.add(obj)
-                obj.create()
-            self._object_cache.setdefault(cls, {})[name] = obj
-            return True
-        except Exception as exc:
-            log.error("Error managing %s '%s': %s", cls.__name__, name, exc)
-            return False
-
-    def _delete_object(self, cls, name):
-        try:
-            obj = self._existing(cls, name)
-            if not obj:
-                log.warning("%s '%s' not found", cls.__name__, name)
-                return False
-            obj.delete()
-            self._object_cache.get(cls, {}).pop(name, None)
-            log.info("Deleted %s '%s'", cls.__name__, name)
-            return True
-        except Exception as exc:
-            log.error("Error deleting %s '%s': %s", cls.__name__, name, exc)
-            return False
-
-    def _object_ops(self, operation, data, device_group, results):
-        if operation == "move":
-            log.info("The move operation applies to rules only; skipping objects")
-            return True
-
-        keys = [key for key in ORDER if key in OBJECTS]
-        if operation == "delete":
-            keys.reverse()
-
-        for key in keys:
-            if key not in data:
-                continue
-            log.info("%s %s in '%s'", OP_WORDS[operation], key, device_group)
-            cls = OBJECTS[key]
-            for record in data[key]:
-                name = record.get("name")
-                if not name:
-                    continue
-                try:
-                    if operation == "create":
-                        params = {k: v for k, v in record.items() if k != "name"}
-                        ok = self._upsert(cls, name, params)
-                    elif operation == "delete":
-                        ok = self._delete_object(cls, name)
-                    else:
-                        obj = self._existing(cls, name)
-                        ok = obj is not None
-                        if obj:
-                            log.info("%s", obj.about())
-                except Exception as exc:
-                    log.error("Error during %s of %s '%s': %s",
-                              operation, key, name, exc)
-                    ok = False
-                results[f"{device_group}/{key}_{name}"] = ok
-        return True
-
-
-    def _existing_rule(self, name):
+    def _get_existing_rule(self, rule_name: str) -> Optional[SecurityRule]:
         if self.rulebase is None:
             return None
-        cache = self._rule_cache.get(id(self.rulebase))
+        cache_key = id(self.rulebase)
+        cache = self._rule_cache.get(cache_key)
         if cache is None:
-            cache = {rule.name: rule for rule in SecurityRule.refreshall(self.rulebase)}
-            self._rule_cache[id(self.rulebase)] = cache
-        return cache.get(name)
+            if self.rulebase.parent is None:
+                self.scope.add(self.rulebase)
+            cache = {
+                rule.name: rule for rule in SecurityRule.refreshall(self.rulebase)
+            }
+            self._rule_cache[cache_key] = cache
+        return cache.get(rule_name)
 
-    def _upsert_rule(self, params):
-        name = params.get("name")
-        if not name:
+    def _set_scope(self, device_group_name: str) -> bool:
+        scope_name = device_group_name.strip()
+        scope_key = "shared" if scope_name.lower() == "shared" else scope_name
+        if self.scope is not None and self._scope_name == scope_key:
+            return True
+
+        self.scope = None
+        self.rulebase = None
+        self._scope_name = scope_key
+        self._object_cache.clear()
+        self._rule_cache.clear()
+
+        if scope_key == "shared":
+            self.scope = self.panorama
+            return True
+        device_group = self._get_device_group(scope_name)
+        if not device_group:
+            logger.warning("Error: device group '%s' does not exist", device_group_name)
             return False
-        params = _filter_params(
-            SecurityRule, {k: v for k, v in params.items() if k != "name"}, name
-        )
+        self.scope = device_group
+        return True
+
+    def _upsert(self, object_type: type, name: str, params: Dict) -> bool:
         try:
-            rule = self._existing_rule(name)
-            if rule:
-                log.info("Rule '%s' already exists, updating", name)
+            existing = self._get_existing_object(object_type, name)
+            if existing:
+                logger.info(
+                    f"{object_type.__name__} '{name}' already exists, updating..."
+                )
                 for key, value in params.items():
-                    setattr(rule, key, value)
-                rule.apply()
-            else:
-                log.info("Rule '%s' does not exist, creating", name)
-                rule = SecurityRule(name=name, **params)
-                self.rulebase.add(rule)
-                rule.create()
-            self._rule_cache.setdefault(id(self.rulebase), {})[name] = rule
-            if self.audit_comment:
-                RuleAuditComment(rule).update(self.audit_comment)
-            return True
-        except Exception as exc:
-            log.error("Failed to upsert rule '%s': %s", name, exc)
+                    if hasattr(existing, key):
+                        setattr(existing, key, value)
+                existing.apply()
+                return bool(existing)
+
+            logger.info(f"{object_type.__name__} '{name}' does not exist, creating...")
+            new_obj = object_type(name=name, **params)
+            self.scope.add(new_obj)
+            new_obj.create()
+            self._object_cache.setdefault(object_type, {})[name] = new_obj
+            return bool(new_obj)
+        except Exception as e:
+            logger.error(f"Error managing {object_type.__name__} '{name}': {e}")
             return False
 
-    def _move_rule(self, name, move):
+    def _delete_object(self, object_type: type, name: str) -> bool:
         try:
-            rule = self._existing_rule(name)
-            if not rule:
-                log.warning("Rule '%s' does not exist", name)
-                return False
-            rule.move(**move)
-            log.info("Rule '%s' moved", name)
-            return True
-        except Exception as exc:
-            log.error("Failed to move rule '%s': %s", name, exc)
+            existing = self._get_existing_object(object_type, name)
+            if existing:
+                existing.delete()
+                self._object_cache.get(object_type, {}).pop(name, None)
+                logger.info(f"Deleted {object_type.__name__} '{name}'")
+                return True
+            logger.warning(f"{object_type.__name__} '{name}' not found")
+            return False
+        except Exception as e:
+            logger.error(f"Error deleting {object_type.__name__} '{name}': {e}")
             return False
 
-    def _delete_rule(self, name):
+
+    def create_or_update_rule(self, rule_params: Dict) -> bool:
+        rule_name = rule_params.get("name")
+        existing_rule = self._get_existing_rule(rule_name)
+
         try:
-            rule = self._existing_rule(name)
-            if not rule:
-                log.warning("Rule '%s' does not exist", name)
-                return False
-            rule.delete()
-            self._rule_cache.get(id(self.rulebase), {}).pop(name, None)
-            log.info("Deleted rule '%s'", name)
+            if existing_rule:
+                logger.info(f"Rule '{rule_name}' already exists, updating...")
+                for key, value in rule_params.items():
+                    if key != "name" and hasattr(existing_rule, key):
+                        setattr(existing_rule, key, value)
+                existing_rule.apply()
+                RuleAuditComment(existing_rule).update(self.audit_comment)
+                logger.info(f"Rule '{rule_name}' updated successfully.")
+                return True
+
+            logger.info(f"Rule '{rule_name}' does not exist, creating...")
+            new_rule = SecurityRule(**rule_params)
+            self.rulebase.add(new_rule)
+            new_rule.create()
+            self._rule_cache.setdefault(id(self.rulebase), {})[rule_name] = new_rule
+            RuleAuditComment(new_rule).update(self.audit_comment)
+            logger.info(f"Rule '{rule_name}' created successfully.")
             return True
-        except Exception as exc:
-            log.error("Failed to delete rule '%s': %s", name, exc)
+        except Exception as e:
+            logger.error(f"Failed to upsert rule '{rule_name}': {e}")
             return False
 
-    def _list_rule(self, name):
-        rule = self._existing_rule(name)
-        if rule:
-            log.info("%s", rule.about())
+    def move_rule(self, rule_name: str, move_params: Dict) -> bool:
+        existing_rule = self._get_existing_rule(rule_name)
+        if not existing_rule:
+            logger.warning(f"Rule '{rule_name}' does not exist.")
+            return False
+        try:
+            existing_rule.move(**move_params)
+            logger.info(f"Rule '{rule_name}' moved successfully.")
             return True
-        log.warning("Rule '%s' does not exist", name)
+        except Exception as e:
+            logger.error(f"Failed to move rule '{rule_name}': {e}")
+            return False
+
+    def delete_rule(self, rule_name: str) -> bool:
+        existing_rule = self._get_existing_rule(rule_name)
+        if not existing_rule:
+            logger.warning(f"Rule '{rule_name}' does not exist.")
+            return False
+        try:
+            existing_rule.delete()
+            if self.rulebase is not None:
+                self._rule_cache.get(id(self.rulebase), {}).pop(rule_name, None)
+            logger.info(f"Rule '{rule_name}' deleted successfully.")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to delete rule '{rule_name}': {e}")
+            return False
+
+    def list_rule(self, rule_name: str) -> bool:
+        existing_rule = self._get_existing_rule(rule_name)
+        if existing_rule:
+            logger.info(existing_rule.about())
+            return True
         return False
 
-    def _rule_ops(self, operation, data, device_group, results):
-        if operation == "create" and not self._check_audit():
+    def _validate_audit_comment(self) -> bool:
+        if not self.audit_comment:
+            logger.warning("Missing rule audit comment")
+            return False
+        if not AUDIT_COMMENT_RE.fullmatch(self.audit_comment):
+            logger.warning("Invalid rule audit comment")
+            return False
+        return True
+
+    def _ordered_object_keys(self, operation: str) -> List[str]:
+        keys = [k for k in CREATION_ORDER if k in OBJECT_TYPES]
+        keys.extend(k for k in OBJECT_TYPES if k not in keys)
+        if operation == "delete":
+            keys.reverse()
+        return keys
+
+    def _run_object_ops(
+        self,
+        operation: str,
+        object_data: Dict,
+        device_group_name: str,
+        results: Dict[str, bool],
+    ) -> bool:
+        for object_key in self._ordered_object_keys(operation):
+            if object_key not in object_data:
+                continue
+
+            object_cls = OBJECT_TYPES[object_key]
+            _log_section(
+                f"{operation.capitalize()}ing {object_key}s in '{device_group_name}'"
+            )
+            self.object_type = object_cls
+
+            for obj in object_data[object_key]:
+                name = obj.get("name")
+                if not name:
+                    continue
+
+                if operation == "create":
+                    params = _coerce_record_fields(
+                        object_key,
+                        {k: v for k, v in obj.items() if k != "name"},
+                    )
+                    success = self._upsert(object_cls, name, params)
+                elif operation == "delete":
+                    success = self._delete_object(object_cls, name)
+                elif operation == "list":
+                    existing = self._get_existing_object(object_cls, name)
+                    success = existing is not None
+                    if existing:
+                        logger.info(existing.about())
+                else:
+                    continue
+
+                results[f"{object_key}_{name}"] = success
+
+        return True
+
+    def _run_rule_ops(
+        self,
+        operation: str,
+        object_data: Dict,
+        device_group_name: str,
+        results: Dict[str, bool],
+    ) -> bool:
+        present = [(k, RULEBASE_TYPES[k]) for k in RULEBASE_TYPES if k in object_data]
+        if not present:
+            return True
+
+        if operation == "create" and not self._validate_audit_comment():
             return False
 
-        for rulebase_key in [k for k in RULEBASES if k in data]:
-            self.rulebase = self._ensure_rulebase(
-                self.scope, RULEBASES[rulebase_key]
+        for rulebase_key, rulebase_cls in present:
+            self.rulebase = rulebase_cls()
+            _log_section(
+                f"{operation.capitalize()}ing rules in '{device_group_name}'"
             )
-            log.info("%s security rules in '%s' (%s)",
-                     OP_WORDS[operation], device_group, rulebase_key)
-            pending_moves = []
 
-            for rule in data[rulebase_key]:
+            for rule in object_data[rulebase_key]:
                 name = rule.get("name")
                 if not name:
                     continue
-                move = rule.get("move")
-                result_key = f"{device_group}/{rulebase_key}_{name}"
+                move_params = rule.get("move", {})
 
                 if operation == "create":
-                    params = {
-                        k: v for k, v in rule.items()
-                        if k not in ("move", "name") and v is not None
-                    }
-                    ok = self._upsert_rule({"name": name, **params})
-                    results[result_key] = ok
-                    if ok and move:
-                        pending_moves.append((name, move, result_key))
+                    rule_params = {k: v for k, v in rule.items() if k != "move" and v}
+                    success = self.create_or_update_rule(rule_params)
+                    if move_params:
+                        success = self.move_rule(name, move_params)
                 elif operation == "delete":
-                    results[result_key] = self._delete_rule(name)
+                    success = self.delete_rule(name)
                 elif operation == "list":
-                    results[result_key] = self._list_rule(name)
+                    success = self.list_rule(name)
                 elif operation == "move":
-                    if not move:
-                        log.warning("Rule '%s' has no move parameters", name)
-                        results[result_key] = False
-                    else:
-                        results[result_key] = self._move_rule(name, move)
-
-            # Apply moves after all rules exist/are updated.
-            for name, move, result_key in pending_moves:
-                if not self._move_rule(name, move):
-                    results[result_key] = False
-        return True
-
-
-    def _check_audit(self):
-        if not self.audit_comment:
-            log.error("Rule creation requires an audit comment")
-            return False
-        comment = str(self.audit_comment).strip().upper()
-        if not AUDIT_RE.fullmatch(comment):
-            log.error("Invalid audit comment %r; expected CHG#######, "
-                      "RITM#######, or INC########", self.audit_comment)
-            return False
-        self.audit_comment = comment
-        return True
-
-    def _commit(self, results):
-        failures = [name for name, ok in results.items() if ok is False]
-        if not self.commit_changes:
-            log.info("Updated candidate configuration; not committed")
-            return
-        if failures:
-            log.warning("Commit skipped; %d operation(s) failed", len(failures))
-            return
-        log.info("Committing changes...")
-        try:
-            result = self.panorama.commit(
-                admins=[self.username] if self.username else None, sync=True
-            )
-        except Exception as exc:
-            log.error("Commit failed: %s", exc)
-            results["commit"] = False
-            return
-        if isinstance(result, dict) and result.get("success") is False:
-            log.error("Commit failed: %s",
-                      result.get("messages") or result.get("result") or "unknown")
-            results["commit"] = False
-            return
-        log.info("Commit completed")
-
-    def run(self, operation, config):
-        results = {}
-        if config.get("errors"):
-            for error in config["errors"]:
-                log.error("Configuration error: %s", error)
-            results["validation"] = False
-            return results
-
-        rules = config.get("rules") or {}
-        objects = config.get("objects") or {}
-        has_rules = any(r for sections in rules.values() for r in sections.values())
-        if operation == "create" and has_rules and not self._check_audit():
-            results["validation"] = False
-            return results
-
-        try:
-            for device_group in sorted(set(objects) | set(rules)):
-                if not self._set_scope(device_group):
-                    results[f"scope_{device_group}"] = False
+                    if not move_params:
+                        continue
+                    success = self.move_rule(name, move_params)
+                else:
                     continue
 
-                object_data = objects.get(device_group)
-                rule_data = rules.get(device_group)
-                if operation == "delete":
-                    stages = [
-                        (rule_data, self._rule_ops),
-                        (object_data, self._object_ops),
-                    ]
-                else:
-                    stages = [
-                        (object_data, self._object_ops),
-                        (rule_data, self._rule_ops),
-                    ]
+                results[f"{rulebase_key}_{name}"] = success
 
-                for data, runner in stages:
-                    if data and not runner(operation, data, device_group, results):
-                        results[f"{device_group}/aborted"] = False
+        return True
+
+    def _maybe_commit(self, results: Dict[str, bool]) -> None:
+        failures = [k for k, v in results.items() if v is False]
+        if self.commit_changes and not failures:
+            logger.info("Committing changes...")
+            admins = [self.username] if self.username else None
+            self.panorama.commit(admins=admins, sync=True)
+            logger.info("Commit completed successfully")
+        else:
+            logger.info("Updated candidate configuration. Changes not committed")
+
+    # --- Entry Point -----------------------------------------------------------
+    def run_operation(
+        self,
+        operation: str,
+        cfg_data: Dict[str, Any],
+    ) -> Dict[str, bool]:
+        objects_cfg = cfg_data.get("objects") or {}
+        rules_cfg = cfg_data.get("rules") or {}
+        op = OperationType.from_string(operation.strip().lower()).value
+        results: Dict[str, bool] = {}
+
+        # Deletion order: rules first (they reference objects).
+        # Create/list/move order: objects first, then rules.
+        if op == "delete":
+            ordered_sections: List[
+                tuple[Dict[str, Dict[str, List[Dict]]], Callable[..., bool]]
+            ] = [
+                (rules_cfg, self._run_rule_ops),
+                (objects_cfg, self._run_object_ops),
+            ]
+        else:
+            ordered_sections = [
+                (objects_cfg, self._run_object_ops),
+                (rules_cfg, self._run_rule_ops),
+            ]
+
+        try:
+            for section_cfg, runner in ordered_sections:
+                for device_group_name, section_data in section_cfg.items():
+                    if not self._set_scope(device_group_name):
+                        logger.error(
+                            "Skipping device group '%s' — scope could not be set",
+                            device_group_name,
+                        )
+                        results[f"scope_{device_group_name}"] = False
+                        continue
+                    if not section_data:
+                        continue
+                    if not runner(op, section_data, device_group_name, results):
                         return results
 
-            if operation in ("create", "delete", "move") and results:
-                self._commit(results)
+            if op in ("create", "delete", "move") and results:
+                self._maybe_commit(results)
+
             return results
-        except Exception as exc:
-            log.error("Error during %s: %s", operation, exc, exc_info=True)
-            results[f"operation_{operation}"] = False
+
+        except Exception as e:
+            logger.error("Error in object operation: %s", e, exc_info=True)
             return results
 
 
-def _arguments(argv=None):
+def parse_arguments():
     class Password(argparse.Action):
         def __call__(self, parser, namespace, values, option_string):
-            setattr(namespace, self.dest, values or getpass.getpass())
+            if values is None:
+                values = getpass.getpass()
+            setattr(namespace, self.dest, values)
 
     parser = argparse.ArgumentParser(
-        description="Manage Panorama objects and security rules."
+        description="Arguments to run PanoramaManager script"
     )
-    parser.add_argument("-H", "--hostname", help="Panorama hostname or IP")
-    parser.add_argument("-u", "--username", help="Panorama admin username")
-    parser.add_argument("-f", "--file", required=True, help="Excel or JSON config")
     parser.add_argument(
-        "-o", "--operation", choices=["create", "delete", "move", "list"],
-        nargs="?", const="list", default="list", help="Operation (default: list)",
+        "--hostname", "-H", required=True,
+        help="Panorama hostname or IP address",
     )
-    auth = parser.add_mutually_exclusive_group()
-    auth.add_argument("-p", "--password", action=Password, nargs="?",
-                      dest="passwd", help="Panorama admin password")
-    auth.add_argument("-a", "--apikey", help="Panorama API key")
-    parser.add_argument("--audit", help="Rule audit comment")
+    parser.add_argument(
+        "--username", "-u", type=str,
+        help="Panorama admin username",
+    )
+    parser.add_argument(
+        "--file", "-f", type=str,
+        help="Configuration file name (.xlsx Excel workbook or .json)",
+    )
+    parser.add_argument(
+        "--operation", "-o",
+        choices=["create", "delete", "move", "list"],
+        nargs="?", const="list", default="list",
+        help="Operation modes are create, delete, move, or list. Default to 'list'",
+    )
+
+    auth = parser.add_mutually_exclusive_group(required=False)
+    auth.add_argument(
+        "--password", "-p", action=Password, nargs="?", dest="passwd",
+        help="Panorama admin password",
+    )
+    auth.add_argument("--apikey", "-a", type=str, help="Panorama API key")
+
+    parser.add_argument("--audit", type=str, help="Rule audit comments")
     parser.add_argument("--commit", action="store_true", help="Commit changes")
-    parser.add_argument("--check", action="store_true",
-                        help="Validate config offline for the chosen operation")
-    args = parser.parse_args(argv)
-    if not args.check and not args.hostname:
-        parser.error("--hostname is required unless --check is used")
-    return args
+
+    return parser.parse_args()
 
 
-def _config_path(value):
-    path = Path(value).expanduser()
-    if path.is_absolute():
-        return path if path.is_file() else None
-    here = Path(__file__).resolve().parent
-    for base in (Path.cwd(), here, here / "config"):
-        candidate = base / path
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _vault_secret(key):
-    """Read one secret from the optional local encrypted vault."""
-    for base in (Path.home() / "python-project" / "modules", Path.cwd(),
-                 Path(__file__).resolve().parent):
-        if (base / "encryption.py").is_file():
-            sys.path.insert(0, str(base))
-            break
+def get_secret(vault, vaultpath):
     from encryption import CredentialManager
-
-    return CredentialManager(
-        file_path=Path(os.environ.get(
-            "PANOS_VAULT_DIR", Path.home() / "python-project" / "secrets")),
-        file_name=os.environ.get("PANOS_VAULT_FILE", "panos_secrets.bin"),
-    ).decrypt(os.environ.get("PANOS_VAULT_KEY")).get(key)
+    return CredentialManager(vault, vaultpath).decrypt()
 
 
-def _summary(config):
-    objects, rules = config.get("objects") or {}, config.get("rules") or {}
-    for device_group in sorted(set(objects) | set(rules)):
-        parts = [f"{key}={len(value)}"
-                 for section in (objects, rules)
-                 for key, value in (section.get(device_group) or {}).items()]
-        log.info("%s: %s", device_group, ", ".join(parts))
+def main():
+    args = parse_arguments()
+    base_path = Path.home() / "pyenv3.12" / "panos" / "pan_project"
+    filepath = Path(f"{base_path}/config/{args.file}")
 
+    PANORAMA_HOST = args.hostname
+    API_KEY = args.apikey
+    USERNAME = args.username
+    PASSWORD = args.passwd
+    OPERATION = args.operation
+    AUDIT_COMMENT = args.audit or None
+    COMMIT = args.commit
+    VAULT = "panos_secrets.bin"
+    vaultpath = Path.home() / "pyenv3.9" / "secrets"
 
-def main(argv=None):
-    args = _arguments(argv)
-    path = _config_path(args.file)
-    if path is None:
-        log.error("Configuration file not found: %s", args.file)
-        return 1
-    try:
-        config = _load(path)
-    except Exception as exc:
-        log.error("Failed to load '%s': %s", path, exc)
-        return 1
-
-    audit = args.audit or config.get("audit_comment")
-
-    if args.check:
-        _summary(config)
-        errors = list(config.get("errors") or [])
-        if args.operation == "create" and any(
-            records for sections in (config.get("rules") or {}).values()
-            for records in sections.values()
-        ):
-            if not audit:
-                errors.append("rule creation requires an audit comment")
-            elif not AUDIT_RE.fullmatch(str(audit).strip().upper()):
-                errors.append(f"invalid audit comment {audit!r}")
-        for error in errors:
-            log.error("Configuration error: %s", error)
-        if errors:
-            return 1
-        log.info("Configuration is valid")
-        return 0
-
-    if not config.get("objects") and not config.get("rules"):
-        log.info("Nothing to do")
-        return 0
-
-    api_key = args.apikey
-    username = args.username
-    password = args.passwd or os.environ.get("PANOS_PASSWORD")
-    if not api_key and not username:
-        try:
-            api_key = _vault_secret("pano_apikey")
-        except Exception as exc:
-            log.error("Vault lookup failed: %s", exc)
-            return 1
-    if username and not password:
-        try:
-            password = _vault_secret(username)
-        except Exception as exc:
-            log.error("Vault lookup failed: %s", exc)
-            return 1
-    if not api_key and not (username and password):
-        log.error("No credentials supplied")
-        return 1
+    if not os.path.isfile(filepath):
+        logger.info("Error: Objects must be provided")
+        sys.exit(0)
 
     try:
-        manager = PanoramaManager(
-            hostname=args.hostname,
-            username=username,
-            password=password,
-            api_key=api_key,
-            audit_comment=audit,
-            commit_changes=args.commit,
-        )
-    except Exception as exc:
-        log.error("Could not initialise: %s", exc)
-        return 1
+        data = _load_config(filepath)
+    except Exception as e:
+        logger.error(f"Failed to load configuration file '{filepath}': {e}")
+        sys.exit(1)
 
-    results = manager.run(args.operation, config)
-    log.info("Operation results:")
-    for name, ok in results.items():
-        log.info("  %s %s", "OK" if ok else "FAILED", name)
-    failures = [name for name, ok in results.items() if ok is False]
-    if failures:
-        log.error("%d operation(s) failed out of %d", len(failures), len(results))
-        return 1
-    log.info("All operations completed successfully")
-    return 0
+    if not AUDIT_COMMENT:
+        AUDIT_COMMENT = data.get("audit_comment")
+
+    if not (data.get("objects") or data.get("rules")):
+        logger.info("Configuration contains no objects or rules, nothing to do.")
+        sys.exit(0)
+
+    # Resolve credentials and construct the manager
+    if not API_KEY and not USERNAME:
+        API_KEY = get_secret(VAULT, vaultpath).get("pano_apikey")
+    if USERNAME and not PASSWORD:
+        PASSWORD = get_secret(VAULT, vaultpath).get(USERNAME)
+
+    manager = PanoramaManager(
+        hostname=PANORAMA_HOST,
+        username=USERNAME,
+        password=PASSWORD,
+        api_key=API_KEY,
+        audit_comment=AUDIT_COMMENT,
+        commit_changes=COMMIT,
+    )
+
+    results = manager.run_operation(OPERATION, data)
+
+    logger.info("Operation results:")
+    for obj_name, success in results.items():
+        logger.info(f"  {'✓' if success else '✗'} {obj_name}")
+
+    _log_section("Operations completed successfully!")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
