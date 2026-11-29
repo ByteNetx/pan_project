@@ -833,9 +833,17 @@ def parse_arguments():
         help="Panorama admin username",
     )
     parser.add_argument(
-        "--file", "-f", type=str,
-        help="Configuration file name (.xlsx Excel workbook or .json)",
+        "--file", "-f", type=str, required=True,
+        help="Configuration file path or name (.xlsx/.xlsm/.json). "
     )
+    parser.add_argument(
+            "--config_dir", type=str,
+            default=os.environ.get(
+                "CONFIG_DIR", str(Path.cwd() / "config")
+            ),
+            help="Configuration directory (default: $CONFIG_DIR or "
+                 "./config)",
+        )
     parser.add_argument(
         "--operation", "-o",
         choices=["create", "delete", "move", "list"],
@@ -852,19 +860,51 @@ def parse_arguments():
 
     parser.add_argument("--audit", type=str, help="Rule audit comments")
     parser.add_argument("--commit", action="store_true", help="Commit changes")
+    parser.add_argument(
+        "--vault_file", type=str,
+        default=os.environ.get("PANOS_VAULT_FILE", "panos_secrets.bin"),
+        help="Credential vault filename (default: $PANOS_VAULT_FILE or "
+             "panos_secrets.bin)",
+    )
+    parser.add_argument(
+        "--vault_dir", type=str,
+        default=os.environ.get(
+            "PANOS_VAULT_DIR", str(Path.home() / "python-project" / "secrets")
+        ),
+        help="Credential vault directory (default: $PANOS_VAULT_DIR or "
+             "~/python-project/secrets)",
+    )
 
     return parser.parse_args()
 
 
-def get_secret(vault, vaultpath):
-    from encryption import CredentialManager
-    return CredentialManager(vault, vaultpath).decrypt()
+def get_secret(vaultpath, vault):
+    try:
+        from encryption import CredentialManager
+    except ImportError:
+        logger.error("Failed to import encryption.CredentialManager")
+        sys.exit(0)
+
+    try:
+        manager = CredentialManager(file_path=vaultpath, file_name=vault)
+        return manager.decrypt()
+    except TypeError:
+        logger.error(
+            "Failed to decrypt credentials. Check vault path and file name."
+        )
+        sys.exit(0)
 
 
 def main():
     args = parse_arguments()
-    base_path = Path.home() / "pyenv3.12" / "panos" / "pan_project"
-    filepath = Path(f"{base_path}/config/{args.file}")
+    filepath = Path(f"{args.config_dir}/{args.file}")
+    if not filepath.is_file():
+        logger.error(
+            "Configuration file not found: %s (searched --config-dir, "
+            "$CONFIG_DIR, cwd, and script directory)",
+            args.file,
+        )
+        sys.exit(1)
 
     PANORAMA_HOST = args.hostname
     API_KEY = args.apikey
@@ -873,12 +913,8 @@ def main():
     OPERATION = args.operation
     AUDIT_COMMENT = args.audit or None
     COMMIT = args.commit
-    VAULT = "panos_secrets.bin"
-    vaultpath = Path.home() / "pyenv3.9" / "secrets"
-
-    if not os.path.isfile(filepath):
-        logger.info("Error: Objects must be provided")
-        sys.exit(0)
+    VAULT_FILE = args.vault_file
+    VAULT_PATH = Path(args.vault_dir).expanduser()
 
     try:
         data = _load_config(filepath)
@@ -893,11 +929,10 @@ def main():
         logger.info("Configuration contains no objects or rules, nothing to do.")
         sys.exit(0)
 
-    # Resolve credentials and construct the manager
     if not API_KEY and not USERNAME:
-        API_KEY = get_secret(VAULT, vaultpath).get("pano_apikey")
+        API_KEY = get_secret(VAULT_PATH, VAULT_FILE).get("pano_apikey")
     if USERNAME and not PASSWORD:
-        PASSWORD = get_secret(VAULT, vaultpath).get(USERNAME)
+        PASSWORD = get_secret(VAULT_PATH, VAULT_FILE).get(USERNAME)
 
     manager = PanoramaManager(
         hostname=PANORAMA_HOST,
