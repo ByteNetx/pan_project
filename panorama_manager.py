@@ -763,7 +763,6 @@ class PanoramaManager:
         else:
             logger.info("Updated candidate configuration. Changes not committed")
 
-    # --- Entry Point -----------------------------------------------------------
     def run_operation(
         self,
         operation: str,
@@ -774,8 +773,6 @@ class PanoramaManager:
         op = OperationType.from_string(operation.strip().lower()).value
         results: Dict[str, bool] = {}
 
-        # Deletion order: rules first (they reference objects).
-        # Create/list/move order: objects first, then rules.
         if op == "delete":
             ordered_sections: List[
                 tuple[Dict[str, Dict[str, List[Dict]]], Callable[..., bool]]
