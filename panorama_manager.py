@@ -433,6 +433,10 @@ class ObjectType(Enum):
     SERVICE_GROUP = "service_group"
     URL_CATEGORY = "url_category"
     EDL = "external_dynamic_list"
+    TAG = "tag"
+    APPLICATION_TAG = "application_tag"
+    APPLICATION_FILTER = "application_filter"
+    APPLICATION_GROUP = "application_group"
 
     @classmethod
     def from_string(cls, value: str) -> "ObjectType":
