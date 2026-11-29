@@ -247,7 +247,7 @@ def _coerce_record_fields(object_key: str, record: Dict[str, Any]) -> Dict[str, 
 def _load_config_from_excel(path: Path) -> Dict[str, Any]:
     try:
         from openpyxl import load_workbook
-    except ImportError as exc:  # pragma: no cover
+    except ImportError as exc:
         raise ImportError(
             "openpyxl is required to read Excel configs. Install with "
             "`pip install openpyxl`."
@@ -894,14 +894,6 @@ def get_secret(vaultpath, vault):
 
 def main():
     args = parse_arguments()
-    filepath = Path(f"{args.config_dir}/{args.file}")
-    if not filepath.is_file():
-        logger.error(
-            "Configuration file not found: %s (searched --config-dir, "
-            "$CONFIG_DIR, cwd, and script directory)",
-            args.file,
-        )
-        sys.exit(1)
 
     PANORAMA_HOST = args.hostname
     API_KEY = args.apikey
@@ -913,18 +905,27 @@ def main():
     VAULT_FILE = args.vault_file
     VAULT_PATH = Path(args.vault_dir).expanduser()
 
+    filepath = Path(f"{args.config_dir}/{args.file}")
+    if not filepath.is_file():
+        logger.error(
+            "Configuration file not found: %s (searched --config-dir, "
+            "$CONFIG_DIR, cwd, and script directory)",
+            args.file,
+        )
+        sys.exit(1)
+
     try:
         data = _load_config(filepath)
     except Exception as e:
         logger.error(f"Failed to load configuration file '{filepath}': {e}")
         sys.exit(1)
 
-    if not AUDIT_COMMENT:
-        AUDIT_COMMENT = data.get("audit_comment")
-
     if not (data.get("objects") or data.get("rules")):
         logger.info("Configuration contains no objects or rules, nothing to do.")
         sys.exit(0)
+
+    if not AUDIT_COMMENT:
+        AUDIT_COMMENT = data.get("audit_comment")
 
     if not API_KEY and not USERNAME:
         API_KEY = get_secret(VAULT_PATH, VAULT_FILE).get("pano_apikey")
